@@ -1,10 +1,14 @@
-"""Owner-only co rem snapshot over the existing authenticated OIP session."""
+"""Owner-only co rem snapshot and store queries over the existing authenticated OIP session."""
 
 import asyncio
+import json
 
 from .connect import replay_check_for
 
-MAX_WIKI_BYTES = 16 * 1024 * 1024
+# A bound, so a runaway notebook cannot become an unbounded frame -- but not below what real
+# notebooks reach: the owner's remote page was 17 MiB when 16 refused it (#3699). The
+# Host-relay budget is MAX_WEBSOCKET_MESSAGE_BYTES (256 MiB); O Chat names this number.
+MAX_WIKI_BYTES = 64 * 1024 * 1024
 
 
 async def handle_rem_read(data, send_msg, conn, routes):
@@ -14,6 +18,8 @@ async def handle_rem_read(data, send_msg, conn, routes):
     response = {"type": "WIKI_RESULT", "request_id": request_id, "ok": False}
     if not conn.get("authenticated"):
         response["error"] = "Authentication required"
+    elif conn.get("session_sync_only"):
+        response["error"] = "Session-sync connection cannot read co rem"
     elif not conn.get("signed_commands"):
         from ..auth import authenticated_command_payload
 
@@ -32,12 +38,38 @@ async def handle_rem_read(data, send_msg, conn, routes):
             response["error"] = "co rem is available only to the Host owner"
         elif root is None or not root.is_dir():
             response["error"] = "co rem is not available on this Host"
-        else:
-            from ....rem.reader import render
+        elif data.get("op") == "page":
+            # One page of the remote reader, opened on another device (#3699).
+            from ....rem.files import RemError
+            from ....rem.reader import page_record
 
-            html = await asyncio.to_thread(render, root)
-            if len(html.encode("utf-8")) > MAX_WIKI_BYTES:
-                response["error"] = "co rem reader exceeds the 16 MiB limit"
+            try:
+                response.update(ok=True, result=await asyncio.to_thread(page_record, root, str(data.get("record") or "")))
+            except RemError as error:
+                response["error"] = str(error)
+        elif data.get("op"):
+            from ....rem import store
+            from ....rem.files import RemError
+
+            try:
+                result = await asyncio.to_thread(store.dispatch_query, root, data, max_privacy="all")
+                encoded = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                if len(encoded) > MAX_WIKI_BYTES:
+                    response["error"] = "co rem query result exceeds the 64 MiB limit"
+                else:
+                    response.update(ok=True, result=result)
+            except (RemError, ValueError, TypeError) as error:
+                response["error"] = str(error)
+        else:
+            from ....rem.reader import REMOTE_PAGE, cached_page
+
+            # Only the owner reads this (is_admin above): his own page, not the redacted share (#3573).
+            html, building = await asyncio.to_thread(cached_page, root, REMOTE_PAGE)
+            if html is None:
+                response["error"] = ("REM is preparing your remote snapshot. Try again shortly." if building
+                                     else "The REM remote snapshot is unavailable. Check the Host's reader log.")
+            elif len(html.encode("utf-8")) > MAX_WIKI_BYTES:
+                response["error"] = "co rem reader exceeds the 64 MiB limit"
             else:
                 response.update(ok=True, html=html)
     await send_msg(response)
